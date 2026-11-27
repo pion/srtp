@@ -222,6 +222,49 @@ func TestSessionSRTCPAliases(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 }
 
+func TestSessionSRTCPAliasConflict(t *testing.T) {
+	lim := test.TimeOut(5 * time.Second)
+	defer lim.Stop()
+
+	sender, receiver := buildSessionSRTCPPair(t)
+	defer func() {
+		assert.NoError(t, sender.Close())
+		assert.NoError(t, receiver.Close())
+	}()
+
+	const primarySSRC, rtxSSRC, freeSSRC = uint32(5000), uint32(5001), uint32(5002)
+	primary, err := receiver.OpenReadStream(primarySSRC)
+	require.NoError(t, err)
+	writer, err := sender.OpenWriteStream()
+	require.NoError(t, err)
+
+	// Early feedback creates a separate stream for the RTX SSRC.
+	feedback, err := (&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: rtxSSRC}).Marshal()
+	require.NoError(t, err)
+	_, err = writer.Write(feedback)
+	require.NoError(t, err)
+	rtx, ssrc, err := receiver.AcceptStream()
+	require.NoError(t, err)
+	require.Equal(t, rtxSSRC, ssrc)
+
+	// The conflict must leave both streams intact and the first alias free.
+	stream, err := receiver.OpenReadStream(primarySSRC, freeSSRC, rtxSSRC)
+	require.ErrorIs(t, err, errStreamAlreadyInited)
+	require.Nil(t, stream)
+	stream, err = receiver.OpenReadStream(primarySSRC)
+	require.NoError(t, err)
+	assert.Same(t, primary, stream)
+	stream, err = receiver.OpenReadStream(rtxSSRC, freeSSRC)
+	require.NoError(t, err)
+	assert.Same(t, rtx, stream)
+
+	require.NoError(t, rtx.SetReadDeadline(time.Now().Add(3*time.Second)))
+	buf := make([]byte, len(feedback))
+	n, err := rtx.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, feedback, buf[:n])
+}
+
 func TestSessionSRTCPReplayProtection(t *testing.T) {
 	lim := test.TimeOut(time.Second * 5)
 	defer lim.Stop()
