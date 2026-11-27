@@ -15,6 +15,7 @@ import (
 	"github.com/pion/rtcp"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const rtcpHeaderSize = 4
@@ -174,6 +175,51 @@ func TestSessionSRTCPOpenReadStream(t *testing.T) {
 
 	assert.NoError(t, aSession.Close())
 	assert.NoError(t, bSession.Close())
+}
+
+func TestSessionSRTCPAliases(t *testing.T) {
+	sender, receiver := buildSessionSRTCPPair(t)
+	defer func() {
+		assert.NoError(t, sender.Close())
+		assert.NoError(t, receiver.Close())
+	}()
+
+	const primarySSRC, rtxSSRC = uint32(5000), uint32(5001)
+	stream, err := receiver.OpenReadStream(primarySSRC, rtxSSRC)
+	require.NoError(t, err)
+	writer, err := sender.OpenWriteStream()
+	require.NoError(t, err)
+
+	// Feedback for either SSRC must stay in order, with one copy of the
+	// receiver report even though it names both SSRCs.
+	packets := []rtcp.Packet{
+		&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: rtxSSRC},
+		&rtcp.ReceiverReport{
+			SSRC: 1,
+			Reports: []rtcp.ReceptionReport{
+				{SSRC: primarySSRC},
+				{SSRC: rtxSSRC},
+			},
+		},
+		&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: primarySSRC},
+	}
+	compound, err := rtcp.Marshal(packets)
+	require.NoError(t, err)
+	_, err = writer.Write(compound)
+	require.NoError(t, err)
+
+	require.NoError(t, stream.SetReadDeadline(time.Now().Add(3*time.Second)))
+	buf := make([]byte, len(compound))
+	for _, packet := range packets {
+		expected, marshalErr := packet.Marshal()
+		require.NoError(t, marshalErr)
+		n, readErr := stream.Read(buf)
+		require.NoError(t, readErr)
+		require.Equal(t, expected, buf[:n])
+	}
+	require.NoError(t, stream.Close())
+	_, err = stream.Read(buf)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestSessionSRTCPReplayProtection(t *testing.T) {
