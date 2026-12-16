@@ -15,6 +15,7 @@ import (
 
 	"github.com/pion/logging"
 	"github.com/pion/rtp"
+	"github.com/pion/transport/v5/packetio"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1200,5 +1201,29 @@ func keyTestKeys(t *testing.T, profile ProtectionProfile) SessionKeys {
 		LocalMasterSalt:  bytes.Repeat([]byte{1}, saltLen),
 		RemoteMasterKey:  bytes.Repeat([]byte{2}, keyLen),
 		RemoteMasterSalt: bytes.Repeat([]byte{2}, saltLen),
+	}
+}
+
+func TestSourceReaderReadWithAttributes(t *testing.T) {
+	type key struct{}
+
+	session := &SessionSRTP{session: session{readStreams: map[uint32]readStream{}}}
+	stream, err := session.OpenReadStream(5000)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, stream.Close()) }()
+
+	for i := range 2 {
+		require.NoError(t, stream.write([]byte{byte(i)}, packetio.Attributes{{Key: key{}, Value: i}}))
+	}
+	buffer := make([]byte, 1500)
+	_, err = stream.Peek(buffer)
+	require.NoError(t, err)
+
+	// The first packet was saved by Peek, the second comes from the stream's buffer.
+	for i := range 2 {
+		n, attrs, readErr := readWithAttributes(stream.SourceReader(), buffer, nil)
+		require.NoError(t, readErr)
+		assert.Equal(t, []byte{byte(i)}, buffer[:n])
+		assert.Equal(t, i, attrs.Get(key{}))
 	}
 }

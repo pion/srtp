@@ -179,6 +179,7 @@ func (r *ReadStreamSRTP) NextStream() (*ReadStreamSRTP, error) {
 // SourceReader returns a reader for only this stream's SSRC, excluding RTX.
 // It consumes the same buffered packets as Read, including packets saved by Peek.
 // Reads through these handles must be serialized by the caller.
+// The returned reader also implements ReadWithAttributes.
 func (r *ReadStreamSRTP) SourceReader() io.Reader {
 	return sourceReader{r}
 }
@@ -191,6 +192,11 @@ func (r sourceReader) Read(buf []byte) (int, error) {
 	n, _, err := r.stream.readPacket(buf, nil)
 
 	return n, err
+}
+
+// ReadWithAttributes reads a packet and replaces attrs with its attributes.
+func (r sourceReader) ReadWithAttributes(buf []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	return r.stream.readPacket(buf, attrs)
 }
 
 // Peek reads and decrypts full RTP packet from the nextConn.
