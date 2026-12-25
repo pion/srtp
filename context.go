@@ -329,8 +329,11 @@ func (s *srtpSSRCState) updateRolloverCount(sequenceNumber uint16, difference in
 ) {
 	switch {
 	case hasRemoteRoc:
-		s.index = (uint64(remoteRoc) << 16) | uint64(sequenceNumber)
-		s.rolloverHasProcessed = true
+		remoteIndex := (uint64(remoteRoc) << 16) | uint64(sequenceNumber)
+		if !s.rolloverHasProcessed || remoteIndex > s.index {
+			s.index = remoteIndex
+			s.rolloverHasProcessed = true
+		}
 	case !s.rolloverHasProcessed:
 		s.index |= uint64(sequenceNumber)
 		s.rolloverHasProcessed = true

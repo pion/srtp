@@ -268,3 +268,93 @@ func TestRCC(t *testing.T) {
 		}
 	}
 }
+
+func TestRCCReorderedPacketDoesNotRegressIndex(t *testing.T) {
+	const (
+		ssrc            = uint32(0xcafebabe)
+		rocTransmitRate = uint16(10)
+	)
+
+	basePacket := []byte{
+		0x80, 0x0f, 0x00, 0x00, 0xde, 0xca, 0xfb, 0xad,
+		0xca, 0xfe, 0xba, 0xbe, 0xab, 0xab, 0xab, 0xab,
+		0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+		0xab, 0xab, 0xab, 0xab,
+	}
+
+	cases := []struct {
+		name    string
+		profile ProtectionProfile
+		mode    RCCMode
+	}{
+		{
+			name:    "RCCMode2-AES-CM",
+			profile: ProtectionProfileAes128CmHmacSha1_80,
+			mode:    RCCMode2,
+		},
+		{
+			name:    "RCCMode3-AEAD-GCM",
+			profile: ProtectionProfileAeadAes128Gcm,
+			mode:    RCCMode3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keyLen, err := tc.profile.KeyLen()
+			assert.NoError(t, err)
+			saltLen, err := tc.profile.SaltLen()
+			assert.NoError(t, err)
+
+			masterKey := make([]byte, keyLen)
+			masterSalt := make([]byte, saltLen)
+			opt := RolloverCounterCarryingTransform(tc.mode, rocTransmitRate)
+
+			makeEncrypted := func(roc uint32, seq uint16) ([]byte, []byte) {
+				enc, err := CreateContext(masterKey, masterSalt, tc.profile, opt)
+				assert.NoError(t, err)
+				enc.SetROC(ssrc, roc)
+
+				pkt := slices.Clone(basePacket)
+				var hdr rtp.Header
+				_, err = hdr.Unmarshal(pkt)
+				assert.NoError(t, err)
+				hdr.SequenceNumber = seq
+				_, err = hdr.MarshalTo(pkt)
+				assert.NoError(t, err)
+
+				ct, err := enc.EncryptRTP(nil, pkt, nil)
+				assert.NoError(t, err)
+				return pkt, ct
+			}
+
+			dec, err := CreateContext(masterKey, masterSalt, tc.profile, opt)
+			assert.NoError(t, err)
+
+			plain40000, ct40000 := makeEncrypted(1, 40000)
+			plain0, ct0 := makeEncrypted(1, 0)
+			plain40001, ct40001 := makeEncrypted(1, 40001)
+			plainOldROC, ctOldROC := makeEncrypted(0, 65530)
+
+			got, err := dec.DecryptRTP(nil, ct40000, nil)
+			assert.NoError(t, err)
+			assert.Equal(t, plain40000, got)
+
+			got, err = dec.DecryptRTP(nil, ct0, nil)
+			assert.NoError(t, err)
+			assert.Equal(t, plain0, got)
+
+			got, err = dec.DecryptRTP(nil, ctOldROC, nil)
+			assert.NoError(t, err)
+			assert.Equal(t, plainOldROC, got)
+
+			roc, ok := dec.ROC(ssrc)
+			assert.True(t, ok)
+			assert.Equal(t, uint32(1), roc)
+
+			got, err = dec.DecryptRTP(nil, ct40001, nil)
+			assert.NoError(t, err)
+			assert.Equal(t, plain40001, got)
+		})
+	}
+}
