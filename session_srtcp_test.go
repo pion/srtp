@@ -265,6 +265,45 @@ func TestSessionSRTCPAliasConflict(t *testing.T) {
 	assert.Equal(t, feedback, buf[:n])
 }
 
+func TestSessionSRTCPAliasClose(t *testing.T) {
+	receiver, peer, _ := buildSessionSRTCP(t)
+	defer func() {
+		assert.NoError(t, peer.Close())
+		assert.NoError(t, receiver.Close())
+	}()
+
+	const primarySSRC, rtxSSRC, otherSSRC = uint32(5000), uint32(5001), uint32(5002)
+	stream, err := receiver.OpenReadStream(primarySSRC, rtxSSRC)
+	require.NoError(t, err)
+	_, err = receiver.OpenReadStream(otherSSRC, rtxSSRC)
+	require.ErrorIs(t, err, errStreamAlreadyInited)
+
+	// Repeating an alias and adding a new one reuse the original stream.
+	again, err := receiver.OpenReadStream(primarySSRC, rtxSSRC, otherSSRC)
+	require.NoError(t, err)
+	require.Same(t, stream, again)
+	for _, ssrc := range []uint32{rtxSSRC, otherSSRC} {
+		alias, openErr := receiver.OpenReadStream(ssrc)
+		require.NoError(t, openErr)
+		assert.Same(t, stream, alias)
+		assert.Equal(t, primarySSRC, alias.GetSSRC())
+	}
+
+	// All SSRCs can be reused, even with a different primary.
+	require.NoError(t, stream.Close())
+	replacement, err := receiver.OpenReadStream(rtxSSRC, primarySSRC, otherSSRC)
+	require.NoError(t, err)
+	require.NotSame(t, stream, replacement)
+
+	// Closing the original stream again must leave the replacement intact.
+	require.NoError(t, stream.Close())
+	for _, ssrc := range []uint32{primarySSRC, rtxSSRC, otherSSRC} {
+		current, openErr := receiver.OpenReadStream(ssrc)
+		require.NoError(t, openErr)
+		assert.Same(t, replacement, current)
+	}
+}
+
 func TestSessionSRTCPReplayProtection(t *testing.T) {
 	lim := test.TimeOut(time.Second * 5)
 	defer lim.Stop()
