@@ -1054,3 +1054,31 @@ func TestSessionSRTCPSetRTXExistingStream(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, rtxSSRC, pli.MediaSSRC)
 }
+
+func TestSessionSRTCPSetRTXRetiredStreamClose(t *testing.T) {
+	lim := test.TimeOut(5 * time.Second)
+	defer lim.Stop()
+
+	sender, receiver := buildSessionSRTCPPair(t)
+	defer func() {
+		assert.NoError(t, sender.Close())
+		assert.NoError(t, receiver.Close())
+	}()
+
+	const primarySSRC, rtxSSRC = uint32(5000), uint32(5001)
+
+	stream, err := receiver.OpenReadStream(primarySSRC)
+	require.NoError(t, err)
+	existing, err := receiver.OpenReadStream(rtxSSRC)
+	require.NoError(t, err)
+
+	require.NoError(t, stream.SetRTX(rtxSSRC))
+
+	// Closing the retired stream must not remove stream's RTX mapping.
+	assert.NoError(t, existing.Close())
+
+	receiver.readStreamsLock.Lock()
+	got := receiver.readStreams[rtxSSRC]
+	receiver.readStreamsLock.Unlock()
+	assert.Same(t, stream, got)
+}

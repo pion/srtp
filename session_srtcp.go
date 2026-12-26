@@ -281,3 +281,18 @@ func (s *SessionSRTCP) decrypt(buf []byte, attrs packetio.Attributes) error {
 func (s *SessionSRTCP) UpdateKey(keys SessionKeys, profile ProtectionProfile) error {
 	return s.session.updateKey(keys, profile)
 }
+
+// removeReadStreamIfSame removes the stream registered under ssrc only if it
+// is still stream, so a retired stream cannot remove its replacement.
+func (s *session) removeReadStreamIfSame(ssrc uint32, stream readStream) {
+	s.readStreamsLock.Lock()
+	defer s.readStreamsLock.Unlock()
+
+	if s.readStreamsClosed {
+		return
+	}
+
+	if s.readStreams[ssrc] == stream {
+		delete(s.readStreams, ssrc)
+	}
+}

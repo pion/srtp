@@ -48,7 +48,7 @@ func (r *ReadStreamSRTCP) SetRTX(ssrc uint32) error {
 		return errStreamAlreadyClosed
 	}
 	if r.rtxSSRC != nil && *r.rtxSSRC == ssrc {
-		return errStreamAlreadyInited
+		return nil
 	}
 	if r.rtxSSRC != nil || ssrc == r.ssrc {
 		return errStreamAlreadyInited
@@ -158,9 +158,9 @@ func (r *ReadStreamSRTCP) Close() error {
 			return err
 		}
 
-		r.session.removeReadStream(r.ssrc)
+		r.session.removeReadStreamIfSame(r.ssrc, r)
 		if r.rtxSSRC != nil {
-			r.session.removeReadStream(*r.rtxSSRC)
+			r.session.removeReadStreamIfSame(*r.rtxSSRC, r)
 		}
 		return nil
 	}
