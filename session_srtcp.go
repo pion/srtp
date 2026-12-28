@@ -14,7 +14,7 @@ import (
 	"github.com/pion/transport/v5/packetio"
 )
 
-const defaultSessionSRTCPReplayProtectionWindow = 64
+const defaultSessionSRTCPReplayProtectionWindow = 128
 
 // SessionSRTCP implements io.ReadWriteCloser and provides a bi-directional SRTCP session
 // SRTCP itself does not have a design like this, but it is common in most applications
