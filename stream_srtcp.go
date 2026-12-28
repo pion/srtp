@@ -16,11 +16,13 @@ import (
 // Limit the buffer size to 100KB.
 const srtcpBufferSize = 100 * 1000
 
-// ReadStreamSRTCP handles decryption for a single RTCP SSRC.
+// ReadStreamSRTCP delivers each packet at most once across all its SSRCs.
 type ReadStreamSRTCP struct {
 	mu sync.Mutex
 
-	isClosed chan bool
+	isClosed   bool
+	aliases    []uint32 // Protected by session.readStreamsLock.
+	lastPacket uint64   // Accessed only by the session read loop.
 
 	session  *SessionSRTCP
 	ssrc     uint32
@@ -93,19 +95,22 @@ func (r *ReadStreamSRTCP) Close() error {
 		return errStreamNotInited
 	}
 
-	select {
-	case <-r.isClosed:
-		return errStreamAlreadyClosed
-	default:
-		err := r.buffer.Close()
-		if err != nil {
-			return err
-		}
-
-		r.session.removeReadStream(r.ssrc)
-
+	if r.isClosed {
 		return nil
 	}
+	if err := r.buffer.Close(); err != nil {
+		return err
+	}
+
+	r.session.readStreamsLock.Lock()
+	defer r.session.readStreamsLock.Unlock()
+	delete(r.session.readStreams, r.ssrc)
+	for _, alias := range r.aliases {
+		delete(r.session.readStreams, alias)
+	}
+	r.isClosed = true
+
+	return nil
 }
 
 func (r *ReadStreamSRTCP) init(child streamSession, ssrc uint32) error {
@@ -122,7 +127,6 @@ func (r *ReadStreamSRTCP) init(child streamSession, ssrc uint32) error {
 	r.session = sessionSRTCP
 	r.ssrc = ssrc
 	r.isInited = true
-	r.isClosed = make(chan bool)
 
 	if r.session.bufferFactory != nil {
 		r.buffer = r.session.bufferFactory(packetio.RTCPBufferPacket, ssrc)
@@ -136,7 +140,7 @@ func (r *ReadStreamSRTCP) init(child streamSession, ssrc uint32) error {
 	return nil
 }
 
-// GetSSRC returns the SSRC we are demuxing for.
+// GetSSRC returns the primary SSRC.
 func (r *ReadStreamSRTCP) GetSSRC() uint32 {
 	return r.ssrc
 }

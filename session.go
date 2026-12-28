@@ -74,6 +74,12 @@ func (s *session) getOrCreateReadStream(ssrc uint32, child streamSession, proto 
 	s.readStreamsLock.Lock()
 	defer s.readStreamsLock.Unlock()
 
+	return s.getOrCreateReadStreamLocked(ssrc, child, proto)
+}
+
+func (s *session) getOrCreateReadStreamLocked(
+	ssrc uint32, child streamSession, proto func() readStream,
+) (readStream, bool) {
 	if s.readStreamsClosed {
 		return nil, false
 	}

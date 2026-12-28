@@ -35,6 +35,9 @@ type SessionSRTCP struct {
 	// is lazily populated upon receiving an unknown RTCP type with the SSRCs of all known
 	// types in a compound RTCP packet.
 	compoundSSRCs []uint32
+
+	// Count each RTCP packet separately, even in a compound packet.
+	packetNumber uint64
 }
 
 // NewSessionSRTCP creates a SRTCP session using conn as the underlying transport.
@@ -96,19 +99,39 @@ func (s *SessionSRTCP) OpenWriteStream() (*WriteStreamSRTCP, error) {
 	return s.writeStream, nil
 }
 
-// OpenReadStream opens a read stream for the given SSRC, it can be used
-// if you want a certain SSRC, but don't want to wait for AcceptStream.
-func (s *SessionSRTCP) OpenReadStream(ssrc uint32) (*ReadStreamSRTCP, error) {
-	r, _ := s.session.getOrCreateReadStream(ssrc, s, newReadStreamSRTCP)
+// OpenReadStream opens or reuses a stream for an SSRC and its aliases.
+// Register aliases before feedback arrives. If another stream owns an
+// alias, the call fails without changing any mappings.
+func (s *SessionSRTCP) OpenReadStream(primary uint32, aliases ...uint32) (*ReadStreamSRTCP, error) {
+	s.readStreamsLock.Lock()
+	defer s.readStreamsLock.Unlock()
 
-	if readStream, ok := r.(*ReadStreamSRTCP); ok {
-		return readStream, nil
+	if s.readStreamsClosed {
+		return nil, errStreamAlreadyClosed
+	}
+	existing := s.readStreams[primary]
+	for _, alias := range aliases {
+		if other := s.readStreams[alias]; other != nil && other != existing {
+			return nil, errStreamAlreadyInited
+		}
 	}
 
-	return nil, errFailedTypeAssertion
+	r, _ := s.getOrCreateReadStreamLocked(primary, s, newReadStreamSRTCP)
+	stream, ok := r.(*ReadStreamSRTCP)
+	if !ok {
+		return nil, errFailedTypeAssertion
+	}
+	for _, alias := range aliases {
+		if s.readStreams[alias] == nil {
+			s.readStreams[alias] = stream
+			stream.aliases = append(stream.aliases, alias)
+		}
+	}
+
+	return stream, nil
 }
 
-// AcceptStream returns a stream to handle RTCP for a single SSRC.
+// AcceptStream waits for a new RTCP destination.
 func (s *SessionSRTCP) AcceptStream() (*ReadStreamSRTCP, uint32, error) {
 	stream, ok := <-s.newStream
 	if !ok {
@@ -234,6 +257,7 @@ func (s *SessionSRTCP) decrypt(buf []byte, attrs packetio.Attributes) error {
 			destinations = s.compoundSSRCs
 		}
 
+		s.packetNumber++
 		for _, ssrc := range destinations {
 			r, isNew := s.session.getOrCreateReadStream(ssrc, s, newReadStreamSRTCP)
 			if r == nil {
@@ -249,6 +273,12 @@ func (s *SessionSRTCP) decrypt(buf []byte, attrs packetio.Attributes) error {
 			if !ok {
 				return errFailedTypeAssertion
 			}
+
+			// Multiple SSRCs can point to the same stream.
+			if readStream.lastPacket == s.packetNumber {
+				continue
+			}
+			readStream.lastPacket = s.packetNumber
 
 			_, err = readStream.write(pkt, attrs)
 			if err != nil {
