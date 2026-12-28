@@ -60,6 +60,7 @@ func NewSessionSRTP(conn net.Conn, config *Config) (*SessionSRTP, error) { //nol
 			remoteOptions:       remoteOpts,
 			readStreams:         map[uint32]readStream{},
 			newStream:           make(chan readStream),
+			acceptObserver:      make(chan func(*rtp.Header) bool),
 			acceptStreamTimeout: config.AcceptStreamTimeout,
 			started:             make(chan any),
 			closed:              make(chan any),
@@ -99,10 +100,16 @@ func (s *SessionSRTP) OpenReadStream(ssrc uint32) (*ReadStreamSRTP, error) {
 	return nil, errFailedTypeAssertion
 }
 
-// AcceptStream returns a stream to handle RTCP for a single SSRC.
-func (s *SessionSRTP) AcceptStream() (*ReadStreamSRTP, uint32, error) {
-	stream, ok := <-s.newStream
-	if !ok {
+// AcceptStream waits for a new RTP stream. Pass nil to skip observation.
+// The observer sees authenticated, decrypted headers before buffering.
+// The first callback runs before AcceptStream returns. Return true to stop.
+//
+// The observer must not block or modify the header. Copy any data you keep.
+func (s *SessionSRTP) AcceptStream(
+	observer func(header *rtp.Header) (done bool),
+) (*ReadStreamSRTP, uint32, error) {
+	stream := s.session.acceptStream(observer)
+	if stream == nil {
 		return nil, 0, errStreamAlreadyClosed
 	}
 
@@ -219,19 +226,25 @@ func (s *SessionSRTP) decrypt(buf []byte, attrs packetio.Attributes) error {
 		return err
 	}
 
-	r, isNew := s.session.getOrCreateReadStream(header.SSRC, s, newReadStreamSRTP)
-	if r == nil {
+	stream, isNew := s.session.getOrCreateReadStream(header.SSRC, s, newReadStreamSRTP)
+	if stream == nil {
 		return nil // Session has been closed
-	} else if isNew {
+	}
+
+	readStream, ok := stream.(*ReadStreamSRTP)
+	if !ok {
+		return errFailedTypeAssertion
+	}
+
+	if isNew {
+		readStream.observer = <-s.acceptObserver
+	}
+	readStream.observeHeader(header)
+	if isNew {
 		if !s.session.acceptStreamTimeout.IsZero() {
 			_ = s.session.nextConn.SetReadDeadline(time.Time{})
 		}
-		s.session.newStream <- r // Notify AcceptStream
-	}
-
-	readStream, ok := r.(*ReadStreamSRTP)
-	if !ok {
-		return errFailedTypeAssertion
+		s.session.newStream <- readStream // Notify AcceptStream
 	}
 
 	return readStream.write(decrypted, attrs)

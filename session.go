@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+	"github.com/pion/rtp"
 	"github.com/pion/transport/v5/packetio"
 )
 
@@ -27,6 +28,7 @@ type session struct {
 	localOptions, remoteOptions []ContextOption
 
 	newStream           chan readStream
+	acceptObserver      chan func(*rtp.Header) bool // Only used by SRTP.
 	acceptStreamTimeout time.Time
 
 	started chan any
@@ -104,6 +106,19 @@ func (s *session) removeReadStream(ssrc uint32) {
 	delete(s.readStreams, ssrc)
 }
 
+// The SRTP read loop hands back each stream before accepting another observer.
+func (s *session) acceptStream(observer func(*rtp.Header) bool) readStream {
+	if s.acceptObserver != nil {
+		select {
+		case s.acceptObserver <- observer:
+		case <-s.closed:
+			return nil
+		}
+	}
+
+	return <-s.newStream
+}
+
 func (s *session) close() error {
 	if s.nextConn == nil {
 		return nil
@@ -111,7 +126,8 @@ func (s *session) close() error {
 		return err
 	}
 
-	for range s.newStream {
+	// Unblock the read loop if no one calls AcceptStream.
+	for s.acceptStream(nil) != nil {
 	}
 
 	<-s.closed

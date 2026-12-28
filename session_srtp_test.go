@@ -82,39 +82,24 @@ func buildSessionSRTPPair(t *testing.T) (*SessionSRTP, *SessionSRTP) { //nolint:
 }
 
 func TestSessionSRTP(t *testing.T) {
-	lim := test.TimeOut(time.Second * 5)
-	defer lim.Stop()
+	defer test.TimeOut(5 * time.Second).Stop()
+	defer test.CheckRoutines(t)()
+	sender, receiver := buildSessionSRTPPair(t)
+	defer func() { assert.NoError(t, sender.Close()) }()
+	defer func() { assert.NoError(t, receiver.Close()) }()
 
-	report := test.CheckRoutines(t)
-	defer report()
+	header := &rtp.Header{Version: 2, SSRC: 5000}
+	payload := []byte{0x00, 0x01, 0x03, 0x04}
+	writer, err := sender.OpenWriteStream()
+	require.NoError(t, err)
+	_, err = writer.WriteRTP(header, bytes.Clone(payload))
+	require.NoError(t, err)
 
-	const (
-		testSSRC      = 5000
-		rtpHeaderSize = 12
-	)
-	testPayload := []byte{0x00, 0x01, 0x03, 0x04}
-	readBuffer := make([]byte, rtpHeaderSize+len(testPayload))
-	aSession, bSession := buildSessionSRTPPair(t)
-
-	aWriteStream, err := aSession.OpenWriteStream()
-	assert.NoError(t, err)
-
-	_, err = aWriteStream.WriteRTP(&rtp.Header{SSRC: testSSRC}, append([]byte{}, testPayload...))
-	assert.NoError(t, err)
-
-	bReadStream, ssrc, err := bSession.AcceptStream()
-	assert.NoError(t, err)
-	assert.Equalf(t, uint32(testSSRC), ssrc, "SSRC mismatch during accept exp(%v) actual(%v)", testSSRC, ssrc)
-
-	_, err = bReadStream.Read(readBuffer)
-	assert.NoError(t, err)
-
-	assert.Equalf(t, readBuffer[rtpHeaderSize:], testPayload,
-		"Sent buffer does not match the one received exp(%v) actual(%v)",
-		testPayload, readBuffer[rtpHeaderSize:])
-
-	assert.NoError(t, aSession.Close())
-	assert.NoError(t, bSession.Close())
+	stream, ssrc, err := receiver.AcceptStream(nil)
+	require.NoError(t, err)
+	assert.Equal(t, header.SSRC, ssrc)
+	_, err = assertPayloadSRTP(t, stream, header.MarshalSize(), payload)
+	require.NoError(t, err)
 }
 
 func TestSessionSRTPWithIODeadline(t *testing.T) {
@@ -151,7 +136,7 @@ func TestSessionSRTPWithIODeadline(t *testing.T) {
 	_, err = aWriteStream.WriteRTP(&rtp.Header{SSRC: testSSRC}, append([]byte{}, testPayload...))
 	assert.NoError(t, err)
 
-	bReadStream, ssrc, err := bSession.AcceptStream()
+	bReadStream, ssrc, err := bSession.AcceptStream(nil)
 	assert.NoError(t, err)
 	assert.Equal(t, uint32(testSSRC), ssrc, "SSRC mismatch during accept exp(%v) actual(%v)", testSSRC, ssrc)
 
@@ -235,8 +220,6 @@ func testSessionSRTPSetRTX(t *testing.T, existing bool) {
 		require.NoError(t, openErr)
 		_, err = writer.WriteRTP(&rtp.Header{SSRC: rtxSSRC, PayloadType: 97, SequenceNumber: 1}, []byte{0, 42, 0xAA})
 		require.NoError(t, err)
-		_, err = rtx.Peek(make([]byte, 1500))
-		require.NoError(t, err)
 		// A caller may use a deadline to stop reading before handing over the stream.
 		require.NoError(t, rtx.SetReadDeadline(time.Now().Add(-time.Second)))
 	}
@@ -314,25 +297,13 @@ func TestSessionSRTPSelectRTXWithoutReaderGoroutine(t *testing.T) {
 	require.NoError(t, primary.SetRTX(5001))
 	require.NoError(t, primary.write([]byte{1}, nil))
 	require.NoError(t, primary.SetReadDeadline(time.Now().Add(time.Second)))
-	selected, err := primary.NextStream()
-	require.NoError(t, err)
-	assert.Same(t, repair, selected)
-	// Selection does not consume anything. A per-SSRC reader can advance independently.
 	buffer := make([]byte, 1500)
-	n, err := primary.SourceReader().Read(buffer)
-	require.NoError(t, err)
-	assert.Equal(t, []byte{1}, buffer[:n])
-	selected, err = primary.NextStream()
-	require.NoError(t, err)
-	assert.Same(t, repair, selected)
-	n, err = repair.SourceReader().Read(buffer)
-	require.NoError(t, err)
-	assert.Equal(t, []byte{2}, buffer[:n])
-	// The combined reader shares consumption with both source handles.
-	require.NoError(t, repair.write([]byte{3}, nil))
-	n, err = primary.Read(buffer)
-	require.NoError(t, err)
-	assert.Equal(t, []byte{3}, buffer[:n])
+	// Queued RTX packets take priority.
+	for _, want := range []byte{2, 1} {
+		n, readErr := primary.Read(buffer)
+		require.NoError(t, readErr)
+		assert.Equal(t, []byte{want}, buffer[:n])
+	}
 	// Check while the streams are open, before cleanup can stop a forwarding reader.
 	checkRoutines()
 }
@@ -503,7 +474,7 @@ func TestSessionSRTPAcceptStreamTimeout(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, newSession, "NewSessionSRTP did not error, but returned nil session")
 
-	_, _, err = newSession.AcceptStream()
+	_, _, err = newSession.AcceptStream(nil)
 	assert.ErrorIs(t, err, errStreamAlreadyClosed)
 
 	assert.NoError(t, newSession.Close())
@@ -535,59 +506,36 @@ func assertPayloadSRTP(
 }
 
 func TestSessionSRTPFailedAuthDoesNotGrowStreams(t *testing.T) {
-	lim := test.TimeOut(time.Second * 5)
-	defer lim.Stop()
+	defer test.TimeOut(5 * time.Second).Stop()
+	defer test.CheckRoutines(t)()
+	sender, receiver := buildSessionSRTPPair(t)
+	defer func() { assert.NoError(t, sender.Close()) }()
+	defer func() { assert.NoError(t, receiver.Close()) }()
 
-	report := test.CheckRoutines(t)
-	defer report()
+	const badSSRC, goodSSRC uint32 = 0xDEADBEEF, 0x12345678
+	sendTestSRTP(t, sender, rtp.Header{Version: 2, SSRC: badSSRC}, true)
+	sendTestSRTP(t, sender, rtp.Header{Version: 2, SSRC: goodSSRC}, false)
 
-	const (
-		badSSRC  = uint32(0xDEADBEEF)
-		goodSSRC = uint32(0x12345678)
-	)
+	// Wait for the read loop to process both packets.
+	_, ssrc, err := receiver.AcceptStream(nil)
+	require.NoError(t, err)
+	assert.Equal(t, goodSSRC, ssrc)
 
-	aSession, bSession := buildSessionSRTPPair(t)
+	receiver.readStreamsLock.Lock()
+	defer receiver.readStreamsLock.Unlock()
+	assert.Len(t, receiver.readStreams, 1)
+	assert.NotContains(t, receiver.readStreams, badSSRC)
+}
 
-	// Encrypt a packet for badSSRC with the correct key, then corrupt its auth tag
-	// so that bSession's remote context rejects it without creating a stream entry.
-	badPkt := &rtp.Packet{
-		Payload: []byte{0x00, 0x01, 0x02, 0x03},
-		Header:  rtp.Header{SSRC: badSSRC, SequenceNumber: 1},
+func sendTestSRTP(t *testing.T, sender *SessionSRTP, header rtp.Header, corruptTag bool) {
+	t.Helper()
+	raw, err := encryptSRTP(sender.localContext, &rtp.Packet{Header: header, Payload: []byte{1}})
+	require.NoError(t, err)
+	if corruptTag {
+		raw[len(raw)-1] ^= 1
 	}
-	badEncrypted, err := encryptSRTP(aSession.session.localContext, badPkt)
-	assert.NoError(t, err)
-	badEncrypted[len(badEncrypted)-1] ^= 0xFF // corrupt last byte of auth tag
-
-	_, err = aSession.session.nextConn.Write(badEncrypted)
-	assert.NoError(t, err)
-
-	// Write a valid packet for goodSSRC so we can synchronize via AcceptStream.
-	// The read goroutine processes packets sequentially, so when AcceptStream
-	// returns the bad packet has already been handled.
-	goodPkt := &rtp.Packet{
-		Payload: []byte{0x00, 0x01, 0x02, 0x03},
-		Header:  rtp.Header{SSRC: goodSSRC, SequenceNumber: 1},
-	}
-	goodEncrypted, err := encryptSRTP(aSession.session.localContext, goodPkt)
-	assert.NoError(t, err)
-
-	_, err = aSession.session.nextConn.Write(goodEncrypted)
-	assert.NoError(t, err)
-
-	_, receivedSSRC, err := bSession.AcceptStream()
-	assert.NoError(t, err)
-	assert.Equal(t, goodSSRC, receivedSSRC, "AcceptStream must return the valid SSRC")
-
-	bSession.session.readStreamsLock.Lock()
-	streamCount := len(bSession.session.readStreams)
-	_, hasBadSSRC := bSession.session.readStreams[badSSRC]
-	bSession.session.readStreamsLock.Unlock()
-
-	assert.Equal(t, 1, streamCount, "readStreams must not grow after failed authentication")
-	assert.False(t, hasBadSSRC, "readStreams must not contain the SSRC from the rejected packet")
-
-	assert.NoError(t, aSession.Close())
-	assert.NoError(t, bSession.Close())
+	_, err = sender.nextConn.Write(raw)
+	require.NoError(t, err)
 }
 
 func encryptSRTP(context *Context, pkt *rtp.Packet) ([]byte, error) {
@@ -632,7 +580,7 @@ func TestSessionSRTPPacketWithPadding(t *testing.T) {
 		"WriteRTP should return the size of the packet including padding, exp(%v) actual(%v)",
 		rtpHeaderSize+paddingSize+len(testPayload)+authTagLen, writeBytes)
 
-	bReadStream, ssrc, err := bSession.AcceptStream()
+	bReadStream, ssrc, err := bSession.AcceptStream(nil)
 	assert.NoError(t, err)
 	assert.Equalf(t, uint32(testSSRC), ssrc, "SSRC mismatch during accept exp(%v) actual(%v)", testSSRC, ssrc)
 
@@ -1201,4 +1149,82 @@ func keyTestKeys(t *testing.T, profile ProtectionProfile) SessionKeys {
 		RemoteMasterKey:  bytes.Repeat([]byte{2}, keyLen),
 		RemoteMasterSalt: bytes.Repeat([]byte{2}, saltLen),
 	}
+}
+
+func TestSessionSRTPHeaderObserver(t *testing.T) {
+	defer test.TimeOut(5 * time.Second).Stop()
+	sender, receiver := buildSessionSRTPPair(t)
+	defer func() { assert.NoError(t, sender.Close()) }()
+	defer func() { assert.NoError(t, receiver.Close()) }()
+	require.NoError(t, sender.UpdateLocalOptions(Cryptex(CryptexModeEnabled)))
+	require.NoError(t, receiver.UpdateRemoteOptions(Cryptex(CryptexModeEnabled)))
+
+	send := func(seq uint16, text string, corrupt bool) {
+		t.Helper()
+		header := rtp.Header{Version: 2, SSRC: 1, SequenceNumber: seq}
+		require.NoError(t, header.SetExtension(1, []byte(text)))
+		sendTestSRTP(t, sender, header, corrupt)
+	}
+
+	var observed []string
+	observe := func(header *rtp.Header) bool {
+		observed = append(observed, string(header.GetExtension(1)))
+
+		return header.SequenceNumber == 2
+	}
+
+	send(1, "first", false)
+	stream, _, err := receiver.AcceptStream(observe)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"first"}, observed)
+
+	send(1, "replay", false)
+	send(2, "bad", true)
+	send(2, "second", false)
+	send(3, "third", false)
+	for _, want := range []string{"first", "second", "third"} {
+		_, header, readErr := stream.ReadRTP(make([]byte, 256))
+		require.NoError(t, readErr)
+		assert.Equal(t, want, string(header.GetExtension(1)))
+	}
+	assert.Equal(t, []string{"first", "second"}, observed)
+
+	require.NoError(t, stream.Close())
+	send(4, "again", false)
+	_, _, err = receiver.AcceptStream(observe)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"first", "second", "again"}, observed)
+}
+
+func TestSessionSRTPConcurrentAcceptStream(t *testing.T) {
+	defer test.TimeOut(5 * time.Second).Stop()
+	sender, receiver := buildSessionSRTPPair(t)
+	defer func() { assert.NoError(t, sender.Close()) }()
+	defer func() { assert.NoError(t, receiver.Close()) }()
+	writer, err := sender.OpenWriteStream()
+	require.NoError(t, err)
+
+	const count = 8
+	var wg sync.WaitGroup
+	wg.Add(count)
+	for range count {
+		go func() {
+			defer wg.Done()
+			var observed uint32
+			stream, ssrc, acceptErr := receiver.AcceptStream(func(header *rtp.Header) bool {
+				observed = header.SSRC
+
+				return true
+			})
+			if assert.NoError(t, acceptErr) {
+				assert.Equal(t, ssrc, observed)
+				assert.Equal(t, ssrc, stream.GetSSRC())
+			}
+		}()
+	}
+	for ssrc := uint32(1); ssrc <= count; ssrc++ {
+		_, err = writer.WriteRTP(&rtp.Header{Version: 2, SSRC: ssrc}, []byte{1})
+		require.NoError(t, err)
+	}
+	wg.Wait()
 }

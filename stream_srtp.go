@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,11 +42,6 @@ func (b *packetBuffer) WriteWithAttributes(buf []byte, attrs packetio.Attributes
 	return b.Buffer.Write(buf, attrs)
 }
 
-type peekedPacket struct {
-	payload    []byte
-	attributes packetio.Attributes
-}
-
 // ReadStreamSRTP receives decrypted RTP for an SSRC and its optional RTX SSRC.
 type ReadStreamSRTP struct {
 	mu sync.Mutex
@@ -66,8 +60,8 @@ type ReadStreamSRTP struct {
 	notify       chan struct{}
 	readDeadline *deadline.Deadline
 
-	buffer        io.ReadWriteCloser
-	peekedPackets []peekedPacket
+	buffer   io.ReadWriteCloser
+	observer func(*rtp.Header) bool // Accessed only by the session read loop.
 }
 
 // Used by getOrCreateReadStream.
@@ -105,6 +99,12 @@ func (r *ReadStreamSRTP) init(child streamSession, ssrc uint32) error {
 	return nil
 }
 
+func (r *ReadStreamSRTP) observeHeader(header *rtp.Header) {
+	if r.observer != nil && r.observer(header) {
+		r.observer = nil
+	}
+}
+
 func (r *ReadStreamSRTP) write(buf []byte, attrs packetio.Attributes) error {
 	// Notify before Write, so custom buffers with blocking writes can be read.
 	r.mu.Lock()
@@ -140,10 +140,8 @@ func (r *ReadStreamSRTP) consumed() {
 	r.mu.Unlock()
 }
 
-// NextStream waits for a packet on this stream or its associated RTX stream,
-// without consuming it. Read the returned stream's SourceReader to consume it.
-// Reads and source selection must be serialized by the caller.
-func (r *ReadStreamSRTP) NextStream() (*ReadStreamSRTP, error) {
+// nextStream waits for a primary or RTX packet.
+func (r *ReadStreamSRTP) nextStream() (*ReadStreamSRTP, error) {
 	for {
 		select {
 		case <-r.readDeadline.Done():
@@ -176,38 +174,8 @@ func (r *ReadStreamSRTP) NextStream() (*ReadStreamSRTP, error) {
 	}
 }
 
-// SourceReader returns a reader for only this stream's SSRC, excluding RTX.
-// It consumes the same buffered packets as Read, including packets saved by Peek.
-// Reads through these handles must be serialized by the caller.
-func (r *ReadStreamSRTP) SourceReader() io.Reader {
-	return sourceReader{r}
-}
-
-type sourceReader struct {
-	stream *ReadStreamSRTP
-}
-
-func (r sourceReader) Read(buf []byte) (int, error) {
-	n, _, err := r.stream.readPacket(buf, nil)
-
-	return n, err
-}
-
-// Peek reads and decrypts full RTP packet from the nextConn.
-// It is then buffered so that a call to `Read` will return it.
-func (r *ReadStreamSRTP) Peek(buf []byte) (n int, err error) {
-	var attrs packetio.Attributes
-	n, attrs, err = readWithAttributes(r.buffer, buf, nil)
-	if err == nil {
-		r.peekedPackets = append(r.peekedPackets, peekedPacket{slices.Clone(buf[:n]), attrs})
-	} else if errors.Is(err, io.ErrShortBuffer) {
-		r.consumed()
-	}
-
-	return
-}
-
-// Read reads and decrypts full RTP packet from the nextConn.
+// Read returns a decrypted RTP or RTX packet with its original SSRC.
+// Callers must serialize reads.
 func (r *ReadStreamSRTP) Read(buf []byte) (int, error) {
 	n, _, err := r.ReadWithAttributes(buf, nil)
 
@@ -217,34 +185,14 @@ func (r *ReadStreamSRTP) Read(buf []byte) (int, error) {
 // ReadWithAttributes reads a decrypted RTP packet and its attributes.
 // It replaces attrs with the packet's attributes, reusing its storage when possible.
 func (r *ReadStreamSRTP) ReadWithAttributes(buf []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
-	stream, err := r.NextStream()
+	stream, err := r.nextStream()
 	if err != nil {
 		return 0, nil, err
 	}
 
-	return stream.readPacket(buf, attrs)
-}
-
-func (r *ReadStreamSRTP) readPacket(buf []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
-	if len(r.peekedPackets) != 0 {
-		clear(attrs)
-		packet := r.peekedPackets[0]
-		if len(packet.payload) > len(buf) {
-			return 0, attrs[:0], io.ErrShortBuffer
-		}
-
-		n := copy(buf, packet.payload)
-		attrs = append(attrs[:0], packet.attributes...)
-		r.peekedPackets[0] = peekedPacket{}
-		r.peekedPackets = r.peekedPackets[1:]
-		r.consumed()
-
-		return n, attrs, nil
-	}
-
-	n, attrs, err := readWithAttributes(r.buffer, buf, attrs)
+	n, attrs, err := readWithAttributes(stream.buffer, buf, attrs)
 	if err == nil || errors.Is(err, io.ErrShortBuffer) {
-		r.consumed()
+		stream.consumed()
 	}
 
 	return n, attrs, err
@@ -296,7 +244,7 @@ func (r *ReadStreamSRTP) setReadDeadline(t time.Time) error {
 // SetRTX routes one repair SSRC to this stream without rewriting its packets.
 // Authentication and replay protection remain separate for each SSRC.
 // Repeating the same SSRC is a no-op; changing it is not supported.
-// If the repair stream already exists, stop reading it (including Peek) first.
+// If the repair stream already exists, stop reading it first.
 // Both sources retain their own buffers. Reads pull from either source without
 // starting a forwarding goroutine. The primary read deadline applies to both.
 // Closing this stream also closes the repair stream.
