@@ -10,7 +10,7 @@ import (
 	"net"
 
 	"github.com/pion/rtp"
-	"github.com/pion/srtp/v3"
+	"github.com/pion/srtp/v4"
 )
 
 func main() {

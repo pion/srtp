@@ -1,4 +1,4 @@
-module github.com/pion/srtp/v3
+module github.com/pion/srtp/v4
 
 go 1.24.0
 
