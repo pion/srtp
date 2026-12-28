@@ -64,9 +64,13 @@ type ReadStreamSRTP struct {
 
 	pending      int
 	notify       chan struct{}
+	peekNotify   chan struct{}
 	readDeadline *deadline.Deadline
 
-	buffer        io.ReadWriteCloser
+	buffer io.ReadWriteCloser
+
+	// readMu orders Peek and Read. Acquire it before mu.
+	readMu        sync.Mutex
 	peekedPackets []peekedPacket
 }
 
@@ -91,6 +95,7 @@ func (r *ReadStreamSRTP) init(child streamSession, ssrc uint32) error {
 	r.ssrc = ssrc
 	r.isInited = true
 	r.notify = make(chan struct{}, 1)
+	r.peekNotify = make(chan struct{}, 1)
 	r.readDeadline = deadline.New()
 
 	// Create a buffer with a 1MB limit
@@ -126,9 +131,11 @@ func (r *ReadStreamSRTP) write(buf []byte, attrs packetio.Attributes) error {
 }
 
 func (r *ReadStreamSRTP) notifyReader() {
-	select {
-	case r.notify <- struct{}{}:
-	default:
+	for _, notify := range [...]chan struct{}{r.notify, r.peekNotify} {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -193,18 +200,51 @@ func (r sourceReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-// Peek reads and decrypts full RTP packet from the nextConn.
+// Peek waits for a packet that hasn't been read or peeked yet and copies it to buf.
 // It is then buffered so that a call to `Read` will return it.
-func (r *ReadStreamSRTP) Peek(buf []byte) (n int, err error) {
-	var attrs packetio.Attributes
-	n, attrs, err = readWithAttributes(r.buffer, buf, nil)
+// Peek may run concurrently with Read, but not with another Peek.
+func (r *ReadStreamSRTP) Peek(buf []byte) (int, error) {
+	for {
+		select {
+		case <-r.readDeadline.Done():
+			return 0, os.ErrDeadlineExceeded
+		default:
+		}
+		if n, ok, err := r.tryPeek(buf); ok {
+			return n, err
+		}
+		select {
+		case <-r.peekNotify:
+		case <-r.readDeadline.Done():
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+}
+
+// tryPeek only reads the buffer when it has a packet, so Read never waits on an idle Peek.
+func (r *ReadStreamSRTP) tryPeek(buf []byte) (n int, ok bool, err error) {
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
+
+	r.mu.Lock()
+	ready, closed := r.pending > len(r.peekedPackets), r.isClosed
+	r.mu.Unlock()
+	if !ready {
+		if closed {
+			return 0, true, io.EOF
+		}
+
+		return 0, false, nil
+	}
+
+	n, attrs, err := readWithAttributes(r.buffer, buf, nil)
 	if err == nil {
 		r.peekedPackets = append(r.peekedPackets, peekedPacket{slices.Clone(buf[:n]), attrs})
 	} else if errors.Is(err, io.ErrShortBuffer) {
 		r.consumed()
 	}
 
-	return
+	return n, true, err
 }
 
 // Read reads and decrypts full RTP packet from the nextConn.
@@ -226,6 +266,9 @@ func (r *ReadStreamSRTP) ReadWithAttributes(buf []byte, attrs packetio.Attribute
 }
 
 func (r *ReadStreamSRTP) readPacket(buf []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	r.readMu.Lock()
+	defer r.readMu.Unlock()
+
 	if len(r.peekedPackets) != 0 {
 		clear(attrs)
 		packet := r.peekedPackets[0]

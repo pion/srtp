@@ -4,8 +4,10 @@
 package srtp
 
 import (
+	"encoding/binary"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/transport/v5/packetio"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type noopConn struct{ closed chan struct{} }
@@ -132,6 +135,68 @@ func TestPeek(t *testing.T) {
 		assert.Equal(t, n, 3)
 		assert.Equal(t, readBuff[:n], thirdBuffer)
 	})
+}
+
+// A Peek waiting for a packet must not delay, drop or reorder packets for Read.
+func TestPeekConcurrentRead(t *testing.T) {
+	stream := &ReadStreamSRTP{}
+	require.NoError(t, stream.init(&SessionSRTP{}, 1234))
+
+	peekDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4)
+		for {
+			if _, err := stream.Peek(buf); err != nil {
+				peekDone <- err
+
+				return
+			}
+		}
+	}()
+
+	buf := make([]byte, 4)
+	for i := range uint32(1000) {
+		require.NoError(t, stream.SetReadDeadline(time.Now().Add(5*time.Second)))
+		require.NoError(t, stream.write(binary.BigEndian.AppendUint32(nil, i), nil))
+		n, err := stream.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, i, binary.BigEndian.Uint32(buf[:n]))
+	}
+
+	require.NoError(t, stream.Close())
+	require.ErrorIs(t, <-peekDone, io.EOF)
+}
+
+// Packets saved by Peek stay readable while another Peek waits for more.
+func TestReadDuringBlockedPeek(t *testing.T) {
+	stream := &ReadStreamSRTP{}
+	require.NoError(t, stream.init(&SessionSRTP{}, 1234))
+	require.NoError(t, stream.write([]byte{0xAA}, nil))
+	_, err := stream.Peek(make([]byte, 1))
+	require.NoError(t, err)
+
+	peekDone := make(chan error, 1)
+	go func() {
+		_, peekErr := stream.Peek(make([]byte, 1))
+		peekDone <- peekErr
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, readErr := stream.Read(make([]byte, 1))
+		readDone <- readErr
+	}()
+	select {
+	case err = <-readDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Read blocked behind Peek")
+	}
+
+	require.NoError(t, stream.SetReadDeadline(time.Now()))
+	require.ErrorIs(t, <-peekDone, os.ErrDeadlineExceeded)
+	require.NoError(t, stream.Close())
 }
 
 func TestBufferFactory(t *testing.T) {
