@@ -61,7 +61,7 @@ type ReadStreamSRTP struct {
 	readDeadline *deadline.Deadline
 
 	buffer   io.ReadWriteCloser
-	observer func(*rtp.Header) bool // Accessed only by the session read loop.
+	observer func(*rtp.Header, int) bool // Accessed only by the session read loop.
 }
 
 // Used by getOrCreateReadStream.
@@ -99,8 +99,20 @@ func (r *ReadStreamSRTP) init(child streamSession, ssrc uint32) error {
 	return nil
 }
 
-func (r *ReadStreamSRTP) observeHeader(header *rtp.Header) {
-	if r.observer != nil && r.observer(header) {
+func (r *ReadStreamSRTP) observeHeader(header *rtp.Header, payload []byte) {
+	if r.observer == nil {
+		return
+	}
+
+	// Header.Unmarshal does not read the padding count from the decrypted packet.
+	header.PaddingSize = 0
+	if header.Padding && len(payload) > 0 {
+		if size := payload[len(payload)-1]; int(size) <= len(payload) {
+			header.PaddingSize = size
+		}
+	}
+
+	if r.observer(header, len(payload)-int(header.PaddingSize)) {
 		r.observer = nil
 	}
 }

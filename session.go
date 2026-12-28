@@ -28,7 +28,7 @@ type session struct {
 	localOptions, remoteOptions []ContextOption
 
 	newStream           chan readStream
-	acceptObserver      chan func(*rtp.Header) bool // Only used by SRTP.
+	acceptObserver      chan func(*rtp.Header, int) bool // Only used by SRTP.
 	acceptStreamTimeout time.Time
 
 	started chan any
@@ -113,7 +113,7 @@ func (s *session) removeReadStream(ssrc uint32) {
 }
 
 // The SRTP read loop hands back each stream before accepting another observer.
-func (s *session) acceptStream(observer func(*rtp.Header) bool) readStream {
+func (s *session) acceptStream(observer func(*rtp.Header, int) bool) readStream {
 	if s.acceptObserver != nil {
 		select {
 		case s.acceptObserver <- observer:

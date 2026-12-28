@@ -1167,7 +1167,8 @@ func TestSessionSRTPHeaderObserver(t *testing.T) {
 	}
 
 	var observed []string
-	observe := func(header *rtp.Header) bool {
+	observe := func(header *rtp.Header, payloadLen int) bool {
+		assert.Equal(t, 1, payloadLen)
 		observed = append(observed, string(header.GetExtension(1)))
 
 		return header.SequenceNumber == 2
@@ -1211,7 +1212,7 @@ func TestSessionSRTPConcurrentAcceptStream(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			var observed uint32
-			stream, ssrc, acceptErr := receiver.AcceptStream(func(header *rtp.Header) bool {
+			stream, ssrc, acceptErr := receiver.AcceptStream(func(header *rtp.Header, _ int) bool {
 				observed = header.SSRC
 
 				return true

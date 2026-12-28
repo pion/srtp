@@ -60,7 +60,7 @@ func NewSessionSRTP(conn net.Conn, config *Config) (*SessionSRTP, error) { //nol
 			remoteOptions:       remoteOpts,
 			readStreams:         map[uint32]readStream{},
 			newStream:           make(chan readStream),
-			acceptObserver:      make(chan func(*rtp.Header) bool),
+			acceptObserver:      make(chan func(*rtp.Header, int) bool),
 			acceptStreamTimeout: config.AcceptStreamTimeout,
 			started:             make(chan any),
 			closed:              make(chan any),
@@ -101,12 +101,14 @@ func (s *SessionSRTP) OpenReadStream(ssrc uint32) (*ReadStreamSRTP, error) {
 }
 
 // AcceptStream waits for a new RTP stream. Pass nil to skip observation.
-// The observer sees authenticated, decrypted headers before buffering.
+// Before buffering, the observer receives the authenticated, decrypted RTP
+// header and the payload length in bytes, excluding padding. A packet is
+// padding-only when header.Padding && payloadLen == 0.
 // The first callback runs before AcceptStream returns. Return true to stop.
 //
 // The observer must not block or modify the header. Copy any data you keep.
 func (s *SessionSRTP) AcceptStream(
-	observer func(header *rtp.Header) (done bool),
+	observer func(header *rtp.Header, payloadLen int) (done bool),
 ) (*ReadStreamSRTP, uint32, error) {
 	stream := s.session.acceptStream(observer)
 	if stream == nil {
@@ -239,7 +241,7 @@ func (s *SessionSRTP) decrypt(buf []byte, attrs packetio.Attributes) error {
 	if isNew {
 		readStream.observer = <-s.acceptObserver
 	}
-	readStream.observeHeader(header)
+	readStream.observeHeader(header, decrypted[headerLen:])
 	if isNew {
 		if !s.session.acceptStreamTimeout.IsZero() {
 			_ = s.session.nextConn.SetReadDeadline(time.Time{})
