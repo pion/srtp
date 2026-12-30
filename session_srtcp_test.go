@@ -265,6 +265,66 @@ func TestSessionSRTCPAliasConflict(t *testing.T) {
 	assert.Equal(t, feedback, buf[:n])
 }
 
+func TestSessionSRTCPRemoveAlias(t *testing.T) {
+	sender, receiver := buildSessionSRTCPPair(t)
+	defer func() {
+		assert.NoError(t, sender.Close())
+		assert.NoError(t, receiver.Close())
+	}()
+
+	const primarySSRC, rtxSSRC, otherSSRC = uint32(5000), uint32(5001), uint32(5002)
+	primary, err := receiver.OpenReadStream(primarySSRC, rtxSSRC, otherSSRC)
+	require.NoError(t, err)
+	writer, err := sender.OpenWriteStream()
+	require.NoError(t, err)
+	require.NoError(t, writer.SetWriteDeadline(time.Now().Add(3*time.Second)))
+
+	sendPLI := func(ssrc uint32) []byte {
+		t.Helper()
+		packet, marshalErr := (&rtcp.PictureLossIndication{SenderSSRC: 1, MediaSSRC: ssrc}).Marshal()
+		require.NoError(t, marshalErr)
+		_, writeErr := writer.Write(packet)
+		require.NoError(t, writeErr)
+
+		return packet
+	}
+	readPLI := func(stream *ReadStreamSRTCP, expected []byte) {
+		t.Helper()
+		require.NoError(t, stream.SetReadDeadline(time.Now().Add(3*time.Second)))
+		buf := make([]byte, len(expected))
+		n, readErr := stream.Read(buf)
+		require.NoError(t, readErr)
+		require.Equal(t, expected, buf[:n])
+	}
+
+	// The second net.Pipe write completes only after the first PLI is queued.
+	queued := sendPLI(primarySSRC)
+	other := sendPLI(otherSSRC)
+	require.False(t, primary.RemoveAlias(primarySSRC))
+	require.True(t, primary.RemoveAlias(rtxSSRC))
+	require.False(t, primary.RemoveAlias(rtxSSRC))
+
+	// The declined RTX SSRC can now be another sender's primary.
+	reused, err := receiver.OpenReadStream(rtxSSRC)
+	require.NoError(t, err)
+	require.NotSame(t, primary, reused)
+	require.False(t, primary.RemoveAlias(rtxSSRC))
+	readPLI(primary, queued)
+	readPLI(primary, other)
+
+	feedback := sendPLI(rtxSSRC)
+	readPLI(primary, sendPLI(primarySSRC))
+	readPLI(reused, feedback)
+	readPLI(primary, sendPLI(otherSSRC))
+
+	// Closing the original stream releases its remaining alias for reuse.
+	require.NoError(t, primary.Close())
+	current, err := receiver.OpenReadStream(rtxSSRC, otherSSRC)
+	require.NoError(t, err)
+	require.Same(t, reused, current)
+	readPLI(reused, sendPLI(rtxSSRC))
+}
+
 func TestSessionSRTCPAliasClose(t *testing.T) {
 	receiver, peer, _ := buildSessionSRTCP(t)
 	defer func() {
@@ -297,6 +357,7 @@ func TestSessionSRTCPAliasClose(t *testing.T) {
 
 	// Closing the original stream again must leave the replacement intact.
 	require.NoError(t, stream.Close())
+	require.False(t, stream.RemoveAlias(rtxSSRC))
 	for _, ssrc := range []uint32{primarySSRC, rtxSSRC, otherSSRC} {
 		current, openErr := receiver.OpenReadStream(ssrc)
 		require.NoError(t, openErr)

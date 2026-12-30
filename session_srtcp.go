@@ -102,6 +102,7 @@ func (s *SessionSRTCP) OpenWriteStream() (*WriteStreamSRTCP, error) {
 // OpenReadStream opens or reuses a stream for an SSRC and its aliases.
 // Register aliases before feedback arrives. If another stream owns an
 // alias, the call fails without changing any mappings.
+// Use [ReadStreamSRTCP.RemoveAlias] to release an alias while keeping the stream open.
 func (s *SessionSRTCP) OpenReadStream(primary uint32, aliases ...uint32) (*ReadStreamSRTCP, error) {
 	s.readStreamsLock.Lock()
 	defer s.readStreamsLock.Unlock()

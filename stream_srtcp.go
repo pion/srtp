@@ -6,6 +6,7 @@ package srtp
 import (
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -84,6 +85,26 @@ func (r *ReadStreamSRTCP) SetReadDeadline(t time.Time) error {
 	}
 
 	return nil
+}
+
+// RemoveAlias unregisters ssrc without closing the stream or discarding queued packets.
+// It returns false for the primary SSRC or any SSRC that is not an alias of this stream.
+func (r *ReadStreamSRTCP) RemoveAlias(ssrc uint32) bool {
+	if r.session == nil || ssrc == r.ssrc {
+		return false
+	}
+
+	r.session.readStreamsLock.Lock()
+	defer r.session.readStreamsLock.Unlock()
+
+	if r.session.readStreams[ssrc] != r {
+		return false
+	}
+
+	delete(r.session.readStreams, ssrc)
+	r.aliases = slices.DeleteFunc(r.aliases, func(alias uint32) bool { return alias == ssrc })
+
+	return true
 }
 
 // Close removes the ReadStream from the session and cleans up any associated state.
